@@ -58,12 +58,25 @@ HOT / COLD ┘         ↑                                        ↑
 
 Guardian 的 `_CALLBACK_SENDER` 是 immutable，**填错只能重新部署**。
 
-## 五、链上证据（待部署后填）
+## 五、链上证据（2026-11-29 实测）
 
 | 环节 | 链 | 交易哈希 |
 |---|---|---|
-| ① 源链事件 | Sepolia | 待补 |
-| ② Reactive `react()` | Lasna | 待补 |
-| ③ 目标链 `GuardianSwept` | Sepolia | 待补 |
+| ① 源链 Transfer | Sepolia | `0x7368eb7e99febd1fb7b565d359b755eed0dc5ad3b8b6b7fe3dc2950a56522df2` |
+| ② Reactive `Watched`/`react()` | Lasna | `0x8cbb2dc5452f86421658af7b3b3793bc5076c33aae0ca8e05afab5a75ae35687` |
+| ③ 目标链 `GuardianSwept` | Sepolia | `0x2266055a91d72c2a4ea3b3e97fa328f5ca6f2944b80c9f76296bf40032ca77d7` |
 
-合约地址：TOKEN / REACTIVE / GUARDIAN 待部署后填。
+**因果链**：② 的 `Watched` 事件 data 前 32 字节 = `0x7368eb7e…`，正是 ① 的源链 txHash；③ 的 `GuardianSwept` topics 里 reactive = ② 所在合约、hot/cold 与订阅绑定一致。
+
+**状态核验**：`remaining` 5→4、`sweptTotal` 60 TEST、`lastReactBlock` 9508427、`sweepCount` 1、冷钱包 500→560 TEST、`debt` 0。
+
+**合约地址**：
+- TestToken (Sepolia) `0x917e87Be1e5FB3428381b18eec82CD8B08a48627`
+- ColdSwitchReactive (Lasna) `0x4cb06EB11CA96A34e8dC0B642C8b383eD2B8817e`
+- Guardian (Sepolia) `0x9857185DF47156fde884c18AfD568278B764DDEA`
+
+## 六、踩坑记录（给复现者）
+
+1. **publicnode gas 低估**：`forge script --broadcast` 部署时 `gasUsed == gasLimit` → OOG。改为 `cast send --create` + `cast estimate --create` 实测后显式给 gasLimit（TestToken 4M / Reactive 2M / Guardian 5M）。
+2. **Guardian 搬资产额度**：最初直接搬 `balanceOf(HOT)`，因超过 approve 额度被 `allowance` 拒绝。改为 `min(余额, 授权额度)`，符合「有限授权」安全边界。
+3. **Callback Proxy 新旧地址**：2026-11 Omni 升级后 Sepolia Proxy 换成 `0xAa14d9Cd…`，旧地址不再投递。

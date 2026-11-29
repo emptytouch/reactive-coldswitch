@@ -5,7 +5,7 @@
 - **赛道**：2 · Set It and Forget It（个人自动化）
 - **场景**：场景手册 2 · 钱包守护
 - **网络**：源链 / 目标链 Ethereum Sepolia，Reactive 侧 Lasna（均为测试网）
-- **状态**：D8 骨架完成，`forge test` 11/11 通过；链上部署证据待补
+- **状态**：D8 骨架完成 + D9 链路跑通，`forge test` 11/11 通过，三笔链上交易已核验
 
 ---
 
@@ -45,51 +45,82 @@
 git clone https://github.com/emptytouch/reactive-coldswitch.git
 cd reactive-coldswitch
 forge build
-cp .env.example .env    # 填入你自己的测试网参数
+cp .env.example .env    # 填入你自己的测试网参数（私钥 + 冷热钱包地址）
 ```
 
-## 4. 部署（按顺序，勿乱）
+## 4. 部署地址（本次实测）
+
+| 合约 | 链 | 地址 |
+|---|---|---|
+| TestToken | Sepolia | `0x917e87Be1e5FB3428381b18eec82CD8B08a48627` |
+| ColdSwitchReactive | Lasna | `0x4cb06EB11CA96A34e8dC0B642C8b383eD2B8817e` |
+| Guardian | Sepolia | `0x9857185DF47156fde884c18AfD568278B764DDEA` |
+
+热钱包 `0x9750Af…B988` / 冷钱包 `0xA0b760…3D63` / Sepolia Proxy `0xAa14d9Cd…D23b4`。
+
+## 5. 三笔证据交易（已验证）
+
+| 环节 | 链 | 交易哈希 | 说明 |
+|---|---|---|---|
+| ① 源链事件 | Sepolia | [`0x7368eb7e…22df2`](https://sepolia.etherscan.io/tx/0x7368eb7e99febd1fb7b565d359b755eed0dc5ad3b8b6b7fe3dc2950a56522df2) | 热钱包转出 60 TEST 到冷钱包，`topic1` = 热钱包 |
+| ② Reactive `react()` | Lasna | [`0x8cbb2dc5…e35687`](https://lasna.reactscan.net/tx/0x8cbb2dc5452f86421658af7b3b3793bc5076c33aae0ca8e05afab5a75ae35687) | `Watched` 事件的 data 里带着源链 txHash `0x7368eb7e…`，证明因果 |
+| ③ 目标链回调 | Sepolia | [`0x2266055a…ca77d7`](https://sepolia.etherscan.io/tx/0x2266055a91d72c2a4ea3b3e97fa328f5ca6f2944b80c9f76296bf40032ca77d7) | `GuardianSwept`，把授权额度内资产搬到冷钱包 |
+
+**状态核验**：`remaining` 5→4、`sweptTotal` = 60 TEST、`lastReactBlock` = 9508427、`sweepCount` = 1、冷钱包余额 500→560 TEST、`debt` = 0。
+
+## 6. 部署步骤（实测可行）
+
+> ⚠️ **关键坑**：`forge script --broadcast` 在 publicnode 上会因 `eth_estimateGas` 低估而 OOG（实测 gasUsed==gasLimit）。部署合约改用 `cast send --create` 并**显式给 gasLimit**，先 `cast estimate --create` 实测。本仓库的 `script/deploy.sh` 是早期的 forge script 版本，已知会踩坑，以本节命令为准。
 
 ```bash
 set -a; source .env; set +a
 
-# ① 源链部署测试代币
-forge script script/Deploy.s.sol:DeployToken --rpc-url $SEPOLIA_RPC_URL --broadcast
-#   把输出的 TOKEN_ADDR 填进 .env
+# ① TestToken（实测 gas 3,249,736，给 4M）
+cast send --create $(forge inspect TestToken bytecode) \
+  --rpc-url $SEPOLIA_RPC_URL --private-key $PRIVATE_KEY --gas-limit 4000000
+#   把 contractAddress 填进 TOKEN_ADDR
 
-# ② Lasna 部署 Reactive（带 lREACT 预付款，避免 debt>0 静默停摆）
-forge script script/Deploy.s.sol:DeployReactive --rpc-url $LASNA_RPC_URL --broadcast
-#   把 REACTIVE_ADDR 填进 .env
+# ② ColdSwitchReactive（构造参数 8 个，实测 864k，给 2M）
+ARGS=$(cast abi-encode "constructor(uint256,address,address,uint256,uint256,uint256,uint256,uint256)" $ORIGIN_CHAIN_ID $TOKEN_ADDR $HOT_WALLET $DEST_CHAIN_ID $THRESHOLD $MAX_SINGLE $MAX_TOTAL $LIMIT)
+BC=$(forge inspect ColdSwitchReactive bytecode)
+cast send --create "${BC}${ARGS#0x}" --rpc-url $LASNA_RPC_URL --private-key $PRIVATE_KEY \
+  --gas-limit 2000000 --value "${REACTIVE_FUND}ether"
+#   把 contractAddress 填进 REACTIVE_ADDR
 
-# ③ 目标链部署 Guardian（构造参数锁定 Reactive / Token / 热钱包 / 冷钱包）
-forge script script/Deploy.s.sol:DeployGuardian --rpc-url $SEPOLIA_RPC_URL --broadcast
-#   把 GUARDIAN_ADDR 填进 .env
+# ③ Guardian（构造参数 5 个，实测 3.4M，给 5M）
+ARGS=$(cast abi-encode "constructor(address,address,address,address,address)" $CALLBACK_PROXY $REACTIVE_ADDR $TOKEN_ADDR $HOT_WALLET $COLD_WALLET)
+BC=$(forge inspect Guardian bytecode)
+cast send --create "${BC}${ARGS#0x}" --rpc-url $SEPOLIA_RPC_URL --private-key $PRIVATE_KEY \
+  --gas-limit 5000000 --value "${GUARDIAN_FUND}ether"
+#   把 contractAddress 填进 GUARDIAN_ADDR
 
-# ④ 回 Lasna 绑定回调地址
-forge script script/Deploy.s.sol:SetRecipient --rpc-url $LASNA_RPC_URL --broadcast
+# ④ 绑定回调地址（Lasna）
+cast send $REACTIVE_ADDR "setRecipient(address)" $GUARDIAN_ADDR --rpc-url $LASNA_RPC_URL --private-key $PRIVATE_KEY
 
-# ⑤ 热钱包给 Guardian 有限授权（用 HOT_WALLET 的私钥）
-forge script script/Deploy.s.sol:ApproveGuardian --rpc-url $SEPOLIA_RPC_URL --broadcast
+# ⑤ 热钱包授权 Guardian（有限额度 MAX_TOTAL）
+cast send $TOKEN_ADDR "approve(address,uint256)" $GUARDIAN_ADDR $MAX_TOTAL --rpc-url $SEPOLIA_RPC_URL --private-key $HOT_WALLET_PRIVATE_KEY
+
+# ⑥ 触发异常转出
+cast send $TOKEN_ADDR "transfer(address,uint256)" $COLD_WALLET $TRIGGER_AMOUNT --rpc-url $SEPOLIA_RPC_URL --private-key $HOT_WALLET_PRIVATE_KEY
 ```
 
-> ⚠️ 部署顺序不能反：Guardian 构造函数需要 Reactive 地址，Reactive 的 `recipient` 又要在 Guardian 部署后回填。另外公开 RPC 的 gas 估算可能偏低导致 OOG，必要时用 `cast send --create --gas-limit` 显式给 gasLimit（本项目踩过这个坑）。
+> 部署顺序不能反：Guardian 构造函数需要 Reactive 地址，Reactive 的 `recipient` 又要在 Guardian 部署后回填。
 
-## 5. 运行与验证
+## 7. 运行与验证
 
 ```bash
-# 模拟异常转出（热钱包转出一笔超过阈值的代币）
-forge script script/Deploy.s.sol:Trigger --rpc-url $SEPOLIA_RPC_URL --broadcast
-
 # 查 Guardian 是否执行了 sweep
 cast call $GUARDIAN_ADDR "sweepCount()(uint256)" --rpc-url $SEPOLIA_RPC_URL
 
+# 查 Reactive 状态
+cast call $REACTIVE_ADDR "remaining()(uint256)" --rpc-url $LASNA_RPC_URL
+cast call $REACTIVE_ADDR "sweptTotal()(uint256)" --rpc-url $LASNA_RPC_URL
+
 # 查 Reactive 是否欠费（应为 0）
-cast call 0x8888888888888888888888888888888888888888 "debt(address)(uint256)" $REACTIVE_ADDR --rpc-url $LASNA_RPC_URL | cast to-dec
+cast call 0x8888888888888888888888888888888888888888 "debt(address)(uint256)" $REACTIVE_ADDR --rpc-url $LASNA_RPC_URL
 ```
 
-三笔证据交易（源链事件 / Lasna `react()` / 目标链 `GuardianSwept`）待链上部署后填入：`docs/architecture.md`。
-
-## 6. 测试
+## 8. 测试
 
 ```bash
 forge test -vv
@@ -97,8 +128,8 @@ forge test -vv
 
 11 个用例覆盖：构造订阅、onlySystem、正常触发、阈值/来源/重放/单次上限拦截、次数上限自动退订、完整链路搬资产、冒充回调被拒、伪造 sender 被拒。
 
-## 7. AI 使用声明
+## 9. AI 使用声明
 
 - 使用工具：Claude Code（WorkBuddy）
 - AI 生成部分：合约骨架、部署脚本、测试用例、README 初稿
-- 人工验证：`forge test` 11/11 通过；逐行 review 确认 Omni 合规（`react()` 加 `onlySystem`、回调用 `requestCallbackV_1_0`、无 `vm` 修饰符、无 `emit Callback`）；链上部署验证待补
+- 人工验证：`forge test` 11/11 通过；逐行 review 确认 Omni 合规（`react()` 加 `onlySystem`、回调用 `requestCallbackV_1_0`、无 `vm` 修饰符、无 `emit Callback`）；Sepolia / Lasna 测试网三笔真实交易验证链路（见第 5 节）
